@@ -116,6 +116,7 @@ export default class KimochiOverlay extends Extension {
         this._shift = null;
         this._buttons = 0;
         this._focusBeforePopup = null;
+        this._readerFocusChecks = new Set();
         this._group = new Clutter.Actor({reactive: false});
         addChrome(this._group, {affectsInputRegion: false, trackFullscreen: false});
         this._bus = Gio.DBusExportedObject.wrapJSObject(XML, this);
@@ -2444,24 +2445,40 @@ export default class KimochiOverlay extends Extension {
 
     // Mutter can activate a newly mapped same-app toplevel despite GTK's focus_on_map=false: the
     // reader then lost the Log or the game to the Yomitan API pop-up, and Kimochi read that as
-    // leaving the text and closed it. Hand the focus straight back, unless the reader clicked it.
+    // leaving the text and closed it. Its focus notification can arrive before Mutter reports the
+    // click's button state, though, so briefly wait for that press before handing focus back.
     _readerPopupTookFocus(win) {
         if (!this._isReaderPopup(win)) return false;
-        const [x, y, mods] = global.get_pointer();
-        const r = win.get_frame_rect();
-        const clicked =
-            Boolean(mods & Clutter.ModifierType.BUTTON1_MASK) &&
-            x >= r.x &&
-            x < r.x + r.width &&
-            y >= r.y &&
-            y < r.y + r.height;
+        const clicked = () => {
+            const [x, y, mods] = global.get_pointer();
+            const r = win.get_frame_rect();
+            const buttons =
+                Clutter.ModifierType.BUTTON1_MASK |
+                Clutter.ModifierType.BUTTON2_MASK |
+                Clutter.ModifierType.BUTTON3_MASK;
+            return (
+                Boolean(mods & buttons) &&
+                x >= r.x &&
+                x < r.x + r.width &&
+                y >= r.y &&
+                y < r.y + r.height
+            );
+        };
         const previous = this._focusBeforeReader;
-        if (clicked || !previous?.get_compositor_private()) return true;
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            if (global.display.focus_window === win && previous.get_compositor_private())
-                previous.activate(global.get_current_time());
+        if (clicked() || !previous?.get_compositor_private()) return true;
+        const started = GLib.get_monotonic_time();
+        let timer = 0;
+        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2, () => {
+            if (global.display.focus_window !== win || clicked()) {
+                this._readerFocusChecks.delete(timer);
+                return GLib.SOURCE_REMOVE;
+            }
+            if (GLib.get_monotonic_time() - started < 100000) return GLib.SOURCE_CONTINUE;
+            this._readerFocusChecks.delete(timer);
+            if (previous.get_compositor_private()) previous.activate(global.get_current_time());
             return GLib.SOURCE_REMOVE;
         });
+        this._readerFocusChecks.add(timer);
         return true;
     }
 
@@ -2563,6 +2580,8 @@ export default class KimochiOverlay extends Extension {
         if (this._lockSignal) Main.sessionMode.disconnect(this._lockSignal);
         if (this._pointerSignal) global.stage.disconnect(this._pointerSignal);
         if (this._focusSignal) global.display.disconnect(this._focusSignal);
+        for (const timer of this._readerFocusChecks) GLib.source_remove(timer);
+        this._readerFocusChecks.clear();
         this._clear();
         this._bus?.unexport();
         if (this._name) Gio.bus_unown_name(this._name);

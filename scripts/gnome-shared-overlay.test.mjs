@@ -786,10 +786,22 @@ test('the Yomitan API pop-up opens where Kimochi asks and stays above, once it m
 })
 test('a Yomitan API pop-up that Mutter activates as it maps hands the focus back, unless clicked', () => {
   const { o, context } = shellFixture()
-  const idle = []
-  context.GLib.idle_add = (_priority, fn) => idle.push(fn)
-  context.GLib.PRIORITY_DEFAULT_IDLE = 0
+  const checks = []
+  let now = 100
+  o._readerFocusChecks = new Set()
+  context.GLib.get_monotonic_time = () => now
+  context.GLib.timeout_add = (_priority, interval, fn) => {
+    assert.equal(interval, 2)
+    checks.push(fn)
+    return checks.length
+  }
+  context.GLib.source_remove = () => {}
+  context.GLib.SOURCE_CONTINUE = true
+  context.GLib.SOURCE_REMOVE = false
+  context.GLib.PRIORITY_DEFAULT = 0
   context.global.get_current_time = () => 1
+  let pointer = [20, 30, 0]
+  context.global.get_pointer = () => pointer
   let activated = 0
   const log = { get_title: () => 'Kimochi · log', get_pid: () => 8, get_compositor_private: () => ({}) }
   log.activate = () => {
@@ -809,14 +821,28 @@ test('a Yomitan API pop-up that Mutter activates as it maps hands the focus back
   assert.equal(o._readerPopupTookFocus(log), false, 'other windows are not its business')
   context.global.display.focus_window = popup
   assert.equal(o._readerPopupTookFocus(popup), true)
-  for (const fn of idle.splice(0)) fn()
+  const restore = checks.shift()
+  assert.equal(restore(), true, 'wait for a possible click before restoring focus')
+  assert.equal(activated, 0)
+  now += 100001
+  assert.equal(restore(), false)
   assert.equal(activated, 1, 'the Log has the keyboard again')
-  // A click on the card keeps the focus there (scrolling, Add to Anki).
-  context.global.get_pointer = () => [150, 150, 1]
+
+  // A click already down when focus changes keeps it there (scrolling, Add to Anki).
+  pointer = [150, 150, 1]
   context.global.display.focus_window = popup
   assert.equal(o._readerPopupTookFocus(popup), true)
-  for (const fn of idle.splice(0)) fn()
   assert.equal(activated, 1)
+
+  // Mutter may notify focus before its global pointer sample reflects the press. The
+  // deferred check must let the click land instead of restoring the Log too early.
+  pointer = [20, 30, 0]
+  context.global.display.focus_window = log
+  context.global.display.focus_window = popup
+  assert.equal(o._readerPopupTookFocus(popup), true)
+  pointer = [150, 150, 1]
+  for (const fn of checks.splice(0)) fn()
+  assert.equal(activated, 1, 'the click reaches the popup')
 })
 
 test('a new reading from the same client keeps its surface and pop-up up; another source closes them', () => {
